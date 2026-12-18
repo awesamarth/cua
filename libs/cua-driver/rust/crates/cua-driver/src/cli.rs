@@ -1819,3 +1819,155 @@ fn first_sentence(text: &str) -> String {
     }
     s
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(argv: &[&str]) -> Result<Command, (i32, String)> {
+        let argv: Vec<_> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        let args = CliArgs::scan(&argv).map_err(|error| (64, error))?;
+        parse_args(&args)
+    }
+
+    #[test]
+    fn serve_preserves_grant_and_launch_options() {
+        let command = parse(&[
+            "--socket=/tmp/driver.sock",
+            "serve",
+            "--grant",
+            "existing-profile",
+            "--pid-file",
+            "/tmp/driver.pid",
+            "--no-overlay",
+            "--no-automation-prompts",
+        ])
+        .unwrap();
+        assert!(matches!(command, Command::Serve {
+            socket: Some(socket), pid_file: Some(pid_file), grants, no_automation_prompts: true, ..
+        } if socket == "/tmp/driver.sock" && pid_file == "/tmp/driver.pid" && grants == ["existing-profile"]));
+    }
+
+    #[test]
+    fn stop_accepts_an_optional_positive_expected_pid() {
+        assert!(matches!(
+            parse(&["stop"]).unwrap(),
+            Command::Stop {
+                socket: None,
+                expected_pid: None
+            }
+        ));
+        assert!(
+            matches!(parse(&["stop", "--socket", "/tmp/driver.sock", "--expected-pid=123"]).unwrap(),
+            Command::Stop { socket: Some(socket), expected_pid: Some(123) } if socket == "/tmp/driver.sock")
+        );
+        assert_eq!(
+            parse(&["stop", "--expected-pid", "0"]).unwrap_err(),
+            (
+                64,
+                "cua-driver stop: --expected-pid requires a positive integer PID".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn parses_permissions_and_tools_list() {
+        assert!(
+            matches!(parse(&["permissions"]).unwrap(), Command::Permissions { subcommand, json: false } if subcommand == "status")
+        );
+        assert!(
+            matches!(parse(&["permissions", "status", "--json"]).unwrap(), Command::Permissions { subcommand, json: true } if subcommand == "status")
+        );
+        assert!(
+            matches!(parse(&["permissions", "grant"]).unwrap(), Command::Permissions { subcommand, json: false } if subcommand == "grant")
+        );
+        assert!(matches!(
+            parse(&["list-tools"]).unwrap(),
+            Command::ListTools
+        ));
+    }
+
+    #[test]
+    fn call_parses_json_and_shorthand() {
+        for prefix in [&["call", "get_window_state"][..], &["get_window_state"][..]] {
+            let mut args = prefix.to_vec();
+            args.extend([
+                r#"{"pid":42,"window_id":7}"#,
+                "--text",
+                "--screenshot-out-file",
+                "/tmp/snapshot.png",
+            ]);
+            assert!(matches!(parse(&args).unwrap(), Command::Call {
+                tool, json_args: Some(args), screenshot_out_file: Some(path), text: true, ..
+            } if tool == "get_window_state" && args == json!({"pid":42,"window_id":7}) && path == "/tmp/snapshot.png"));
+        }
+        assert!(matches!(
+            parse(&["call", "list_apps"]).unwrap(),
+            Command::Call {
+                json_args: None,
+                ..
+            }
+        ));
+        let (code, message) = parse(&["call", "list_apps", "{not JSON}"]).unwrap_err();
+        assert_eq!(code, 2);
+        assert!(message.contains("positional JSON did not parse"));
+    }
+
+    #[test]
+    fn rejects_unknown_and_misplaced_options() {
+        for command in [
+            "mcp",
+            "serve",
+            "stop",
+            "status",
+            "permissions",
+            "list-tools",
+            "call",
+        ] {
+            let (code, message) = parse(&[command, "--sockte=/tmp/driver.sock"]).unwrap_err();
+            assert_eq!(code, 64);
+            assert!(message.contains("unknown option '--sockte'"), "{message}");
+        }
+        let (code, message) = parse(&["serve", "--grant", "--no-overlay"]).unwrap_err();
+        assert_eq!(
+            (code, message.as_str()),
+            (64, "option '--grant' needs a value")
+        );
+        let (code, message) = parse(&["mcp", "--no-permissions-gate"]).unwrap_err();
+        assert_eq!(code, 64);
+        assert!(message.contains("authorization flags belong to `cua-driver serve`"));
+    }
+
+    #[test]
+    fn permission_status_keeps_the_on_off_text_contract() {
+        let text = permission_status_text(
+            &json!({
+                "accessibility": true,
+                "screen_recording": false,
+                "source": {"attribution": "driver-daemon"},
+            }),
+            "cua-driver",
+        );
+        assert!(text
+            .lines()
+            .any(|line| line == "Accessibility (use your mouse and keyboard): ✅ on"));
+        assert!(text
+            .lines()
+            .any(|line| line == "Screen Recording (see your screen):          ❌ off"));
+        assert!(text.contains("Next: run `cua-driver permissions grant`."));
+        let text = permission_status_text(
+            &json!({
+                "accessibility": true,
+                "screen_recording": true,
+                "screen_recording_capturable": true,
+            }),
+            "cua-driver",
+        );
+        assert_eq!(
+            text.lines().filter(|line| line.contains("✅ on")).count(),
+            2
+        );
+        assert!(!text.contains("Next:"));
+    }
+}

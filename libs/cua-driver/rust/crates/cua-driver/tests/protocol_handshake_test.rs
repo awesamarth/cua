@@ -15,10 +15,9 @@
 use cua_driver_testkit::RawDriver;
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn all_expected_tools_registered() {
-    //! Verify that all tools from the reference implementation are registered.
-    //! Adding a new tool to the reference requires adding it to this list.
+    //! The macOS fork only advertises tools used by its host.
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };
@@ -32,14 +31,14 @@ fn all_expected_tools_registered() {
     let names: std::collections::HashSet<&str> =
         tools.iter().filter_map(|t| t["name"].as_str()).collect();
 
-    // Baseline roster that must be registered on every platform. (The old
-    // Windows mirror additionally listed type_text_chars + screenshot, which
-    // the Windows build does NOT register — a stale, never-run assertion.)
-    let expected: &[&str] = &[
+    let expected = [
         "list_apps",
         "list_windows",
         "get_window_state",
         "launch_app",
+        "bring_to_front",
+        "set_window_frame",
+        "invoke_menu",
         "click",
         "double_click",
         "right_click",
@@ -48,30 +47,25 @@ fn all_expected_tools_registered() {
         "hotkey",
         "set_value",
         "scroll",
-        "zoom",
-        "get_screen_size",
-        "get_cursor_position",
-        "move_cursor",
         "set_agent_cursor_enabled",
-        "set_agent_cursor_motion",
-        "get_agent_cursor_state",
         "check_permissions",
-        "get_config",
-        "set_config",
-        "get_accessibility_tree",
-        "start_recording",
-        "stop_recording",
-        "get_recording_state",
-        "replay_trajectory",
+        "get_browser_state",
+        "browser_prepare",
+        "browser_navigate",
+        "browser_open_tab",
+        "browser_close_tab",
+        "browser_click",
+        "browser_type",
+        "browser_select",
+        "browser_dialog",
+        "browser_pointer",
+        "start_session",
+        "get_session",
+        "list_sessions",
+        "end_session",
         "run_steps",
-        "page",
     ];
-    for name in expected {
-        assert!(
-            names.contains(name),
-            "Missing tool: {name}  (registered: {names:?})"
-        );
-    }
+    assert_eq!(names, expected.into_iter().collect());
 }
 
 #[test]
@@ -98,81 +92,4 @@ fn tools_call_unknown_tool() {
         resp["result"]["content"][0]["text"],
         "Unknown tool: nonexistent_tool"
     );
-}
-
-#[test]
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn page_unknown_action_error() {
-    //! Verify the cross-platform `page` tool is registered and rejects an
-    //! unknown action with a meaningful error.
-    let Some(mut d) = RawDriver::spawn() else {
-        return;
-    };
-
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"page","arguments":{
-            "pid": 1,
-            "window_id": 0,
-            "action": "definitely_not_a_real_action"
-        }}
-    }));
-    let resp = d.recv();
-
-    assert!(
-        resp["result"]["isError"].as_bool().unwrap_or(false),
-        "expected isError=true for unknown action: {resp:?}"
-    );
-    let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
-    assert!(
-        text.to_ascii_lowercase().contains("unknown action"),
-        "error text should mention 'Unknown action': {text}"
-    );
-}
-
-#[test]
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn deprecated_tools_are_marked_in_tools_list() {
-    let Some(mut d) = RawDriver::spawn() else {
-        return;
-    };
-
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
-    let resp = d.recv();
-    let tools = resp["result"]["tools"].as_array().expect("tools array");
-
-    for name in [
-        "replay_trajectory",
-        "install_ffmpeg",
-        "get_accessibility_tree",
-    ] {
-        let tool = tools
-            .iter()
-            .find(|tool| tool["name"] == name)
-            .unwrap_or_else(|| panic!("{name} must still be served until its removal"));
-        assert_eq!(tool["deprecated"]["removal_after"], "2026-11-26", "{name}");
-        assert!(
-            tool["deprecated"]["replacement"]
-                .as_str()
-                .is_some_and(|text| !text.is_empty()),
-            "{name} must name its replacement"
-        );
-        assert!(
-            tool["description"]
-                .as_str()
-                .unwrap()
-                .starts_with("DEPRECATED, removed in the first release after 26 Nov 2026"),
-            "{name}: {}",
-            tool["description"]
-        );
-    }
-    let page = tools.iter().find(|tool| tool["name"] == "page").unwrap();
-    assert!(page.get("deprecated").is_none());
-    let click = tools.iter().find(|tool| tool["name"] == "click").unwrap();
-    assert!(click.get("deprecated").is_none());
 }
