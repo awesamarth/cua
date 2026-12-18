@@ -2141,7 +2141,13 @@ impl BrowserClickTool {
                     .await;
             }
             let key = uuid::Uuid::new_v4().to_string();
-            let before = read_dom_click_state(conn, cdp, &object_id, &key, true).await;
+            // jevdrive fork: no click readback (a baseline read, then up to
+            // 400 ms of polling); the caller re-reads the page anyway.
+            let before = if crate::jevd::cut("clickread") {
+                None
+            } else {
+                read_dom_click_state(conn, cdp, &object_id, &key, true).await
+            };
             let click = conn.call(
                 Some(cdp),
                 "Runtime.callFunctionOn",
@@ -2288,6 +2294,7 @@ impl BrowserClickTool {
         };
         let key = uuid::Uuid::new_v4().to_string();
         let before = match readback_object.as_deref() {
+            Some(_) if crate::jevd::cut("clickread") => None,
             Some(object_id) => read_dom_click_state(conn, cdp, object_id, &key, true).await,
             None => None,
         };
