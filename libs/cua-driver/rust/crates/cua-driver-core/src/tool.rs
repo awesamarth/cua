@@ -2645,17 +2645,7 @@ impl ToolRegistry {
         // platform worker still running keeps its own clone of the lease.
         drop(input_admission);
         restore_public_runtime_result(&mut result, runtime_prefix);
-        // reveal_link returns rect/match readback instead of replacing it with an ActionResult.
-        let reveal_link_readback = resolved_name == "browser_pointer"
-            && public_args["action"] == crate::browser::pointer::REVEAL_LINK_ACTION
-            && result
-                .structured_content
-                .as_ref()
-                .is_some_and(|value| value["status"] == "ok");
-        if result.is_error != Some(true)
-            && crate::action_record::is_action_tool(resolved_name)
-            && !reveal_link_readback
-        {
+        if result.is_error != Some(true) && crate::action_record::is_action_tool(resolved_name) {
             if let Err(error) = publish_action_result(&mut result) {
                 result = ToolResult::error(format!(
                     "internal action outcome mismatch for {resolved_name}: {error}; the tool may have executed. Verify state before retrying."
