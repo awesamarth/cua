@@ -21,38 +21,17 @@
 //! while its socket loop runs in the background. MCP and CLI client processes
 //! never initialize the platform tool registry.
 
-mod autostart;
 mod broken_pipe;
 mod bundle;
-mod check_update_tool;
 mod cli;
-mod connect;
-mod doctor;
-mod driver_service_http;
-#[cfg(any(target_os = "macos", all(test, unix)))]
-mod duplicate_copies;
 mod env_vars;
-mod extension_manager;
-mod history_runtime;
-mod mcp_envelope;
-mod mcp_http;
-mod perception_cli;
 mod platform_main;
 mod private_worker;
 mod proxy;
-mod release_channel;
-mod release_source;
 mod responsibility;
 mod sdk_adapter;
-mod selftest;
 mod serve;
-mod skills;
 mod stop;
-mod telemetry;
-mod updater;
-mod version_check;
-mod vnc;
-mod vnc_cli;
 
 use platform_main::{Platform, PlatformMainHooks};
 use std::sync::Arc;
@@ -63,7 +42,6 @@ fn init_logging() {
         .with_writer(std::io::stderr)
         .with_env_filter(log_filter(&std::env::var("CUA_LOG").unwrap_or_default()))
         .init();
-    telemetry::register_stdio_observer();
 }
 
 fn log_filter(cua_log: &str) -> EnvFilter {
@@ -141,91 +119,6 @@ fn configure_startup_permission_mode(
     Ok(())
 }
 
-/// Execute finite commands in a child so the parent can observe every exit,
-/// including validation failures and legacy `process::exit` paths. Delivery is
-/// delegated to a detached, no-output worker after the child exits, so network
-/// latency is never added to the foreground command.
-fn maybe_wrap_finite_command() {
-    if telemetry::is_wrapped_cli_child() {
-        return;
-    }
-    let Some(command_name) = cli::finite_command_name_from_argv() else {
-        return;
-    };
-    let tool_name = cli::finite_tool_name_from_argv();
-    let computer_action = cli::finite_computer_action_from_argv();
-    let operation = cli::finite_operation_from_argv();
-    let client_kind = cli::finite_client_kind_from_argv();
-    telemetry::spawn_first_run_registration_worker();
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    let started_at = std::time::Instant::now();
-    let status = std::process::Command::new(executable)
-        .args(std::env::args_os().skip(1))
-        .env(telemetry::cli_wrapped_child_env(), "1")
-        .status();
-    let Ok(status) = status else {
-        return;
-    };
-    let exit_code = broken_pipe::shell_exit_code(status);
-    telemetry::spawn_cli_completion_worker(
-        command_name,
-        tool_name.as_deref(),
-        computer_action,
-        operation,
-        client_kind,
-        exit_code,
-        started_at.elapsed(),
-    );
-    std::process::exit(exit_code);
-}
-
-fn run_telemetry_command(command: cli::TelemetryCommand) {
-    match command {
-        cli::TelemetryCommand::InstallEvent => telemetry::capture_install(),
-        cli::TelemetryCommand::Enable => match telemetry::set_enabled(true) {
-            Ok(()) => println!("Telemetry enabled. The retained installation ID will be reused."),
-            Err(error) => {
-                eprintln!("cua-driver: failed to enable telemetry: {error}");
-                std::process::exit(1);
-            }
-        },
-        cli::TelemetryCommand::Disable => match telemetry::set_enabled(false) {
-            Ok(()) => println!("Telemetry disabled. The local installation ID was retained; run `cua-driver telemetry reset-id` to erase it."),
-            Err(error) => {
-                eprintln!("cua-driver: failed to disable telemetry: {error}");
-                std::process::exit(1);
-            }
-        },
-        cli::TelemetryCommand::Status { json } => {
-            let status = telemetry::status();
-            if json {
-                println!("{}", serde_json::to_string_pretty(&status).expect("serialize telemetry status"));
-            } else {
-                println!("Telemetry: {} (source: {})", if status.enabled { "enabled" } else { "disabled" }, status.source);
-                println!("Installation ID: {}", status.installation_id.as_deref().unwrap_or("not created"));
-                println!("Registration recorded: {}", status.registration_recorded);
-                println!("Current release recorded: {}", status.current_release_recorded);
-            }
-        }
-        cli::TelemetryCommand::ResetId => match telemetry::reset_id() {
-            Ok(()) => println!("Telemetry installation ID and event markers erased. The enable/disable preference was retained."),
-            Err(error) => {
-                eprintln!("cua-driver: failed to reset telemetry ID: {error}");
-                std::process::exit(1);
-            }
-        },
-        cli::TelemetryCommand::Inspect { event } => match telemetry::inspect_event(&event) {
-            Ok(payload) => println!("{}", serde_json::to_string_pretty(&payload).expect("serialize telemetry payload")),
-            Err(error) => {
-                eprintln!("cua-driver: {error}");
-                std::process::exit(64);
-            }
-        },
-    }
-}
-
 fn run_cursor_theme_command(args: &[String]) -> ! {
     let executable = match std::env::current_exe() {
         Ok(path) => path,
@@ -262,11 +155,6 @@ fn run_cursor_theme_command(args: &[String]) -> ! {
 
 // ── Public SDK runtime host ──────────────────────────────────────────────
 
-fn register_host_tools(registry: &mut cua_driver_core::tool::ToolRegistry) {
-    history_runtime::register_host_tools(registry);
-    extension_manager::register_host_tools(registry);
-}
-
 /// Construct the canonical SDK-owned runtime for the CLI or daemon host.
 /// The private socket and MCP layers consume this object downstream.
 fn build_driver(
@@ -279,7 +167,7 @@ fn build_driver(
         host_bundle_id: std::env::var(cua_driver_core::HOST_BUNDLE_ID_ENV).ok(),
         claude_code_compatibility: false,
         prepare_desktop_environment: true,
-        register_host_tools: Some(register_host_tools),
+        register_host_tools: None,
         authorization_host: None,
         activity_observer: None,
     })
@@ -312,7 +200,7 @@ fn inspect_tools_without_runtime() -> serde_json::Value {
         host_bundle_id: None,
         claude_code_compatibility: false,
         prepare_desktop_environment: false,
-        register_host_tools: Some(register_host_tools),
+        register_host_tools: None,
         authorization_host: None,
         activity_observer: None,
     })
@@ -403,34 +291,12 @@ fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
     runtime.block_on(proxy::run_direct(driver, text_only))
 }
 
-fn history_admission_requested(explicit: bool, persisted: bool) -> bool {
-    explicit || persisted
-}
-
-#[cfg(test)]
-mod history_admission_tests {
-    use super::history_admission_requested;
-
-    #[test]
-    fn persisted_preview_admission_survives_a_relaunch_without_the_cli_flag() {
-        assert!(history_admission_requested(false, true));
-    }
-
-    #[test]
-    fn admission_requires_an_explicit_or_persisted_request() {
-        assert!(!history_admission_requested(false, false));
-        assert!(history_admission_requested(true, false));
-        assert!(history_admission_requested(true, true));
-    }
-}
-
 fn mcp_uses_direct_runtime(socket: Option<&str>, direct: bool) -> anyhow::Result<bool> {
     mcp_uses_direct_runtime_for(
         cua_driver_core::embedded_mode(),
         socket,
         cfg!(target_os = "macos"),
         direct,
-        history_runtime::preview_admitted_preference(),
     )
 }
 
@@ -439,7 +305,6 @@ fn mcp_uses_direct_runtime_for(
     socket: Option<&str>,
     macos: bool,
     direct: bool,
-    history_preview_admitted: bool,
 ) -> anyhow::Result<bool> {
     if direct && socket.is_some() {
         anyhow::bail!("--direct and --socket are mutually exclusive");
@@ -454,7 +319,7 @@ fn mcp_uses_direct_runtime_for(
         // Preserve LaunchServices/TCC attribution for normal macOS clients.
         Ok(false)
     } else {
-        Ok(socket.is_none() && !history_preview_admitted)
+        Ok(socket.is_none())
     }
 }
 
@@ -464,32 +329,31 @@ mod mcp_runtime_selection_tests {
 
     #[test]
     fn embedded_host_without_private_endpoint_fails_closed() {
-        let error = mcp_uses_direct_runtime_for(true, None, false, false, false).unwrap_err();
+        let error = mcp_uses_direct_runtime_for(true, None, false, false).unwrap_err();
         assert!(error.to_string().contains("--socket"));
-        let error = mcp_uses_direct_runtime_for(true, None, true, false, false).unwrap_err();
+        let error = mcp_uses_direct_runtime_for(true, None, true, false).unwrap_err();
         assert!(error.to_string().contains("--socket"));
     }
 
     #[test]
     fn normal_linux_and_windows_stdio_own_the_runtime() {
-        assert!(mcp_uses_direct_runtime_for(false, None, false, false, false).unwrap());
-        assert!(!mcp_uses_direct_runtime_for(false, Some("service"), false, false, false).unwrap());
-        assert!(!mcp_uses_direct_runtime_for(false, None, false, false, true).unwrap());
+        assert!(mcp_uses_direct_runtime_for(false, None, false, false).unwrap());
+        assert!(!mcp_uses_direct_runtime_for(false, Some("service"), false, false).unwrap());
     }
 
     #[test]
     fn normal_macos_stdio_preserves_the_service_boundary() {
-        assert!(!mcp_uses_direct_runtime_for(false, None, true, false, false).unwrap());
-        assert!(!mcp_uses_direct_runtime_for(false, Some("service"), true, false, false).unwrap());
+        assert!(!mcp_uses_direct_runtime_for(false, None, true, false).unwrap());
+        assert!(!mcp_uses_direct_runtime_for(false, Some("service"), true, false).unwrap());
     }
 
     #[test]
     fn explicit_direct_owns_the_runtime_on_macos_and_in_embedded_hosts() {
-        assert!(mcp_uses_direct_runtime_for(false, None, true, true, false).unwrap());
-        assert!(mcp_uses_direct_runtime_for(true, None, true, true, false).unwrap());
-        assert!(mcp_uses_direct_runtime_for(true, None, false, true, false).unwrap());
+        assert!(mcp_uses_direct_runtime_for(false, None, true, true).unwrap());
+        assert!(mcp_uses_direct_runtime_for(true, None, true, true).unwrap());
+        assert!(mcp_uses_direct_runtime_for(true, None, false, true).unwrap());
         let error =
-            mcp_uses_direct_runtime_for(false, Some("service"), true, true, false).unwrap_err();
+            mcp_uses_direct_runtime_for(false, Some("service"), true, true).unwrap_err();
         assert!(error.to_string().contains("mutually exclusive"));
     }
 }
@@ -502,19 +366,8 @@ fn main() -> std::process::ExitCode {
     if let Some(code) = Platform::early_exit() {
         return exit_code(code);
     }
-    cua_driver_sdk::configure_perception_client_resolver(
-        extension_manager::perception_client_resolver(),
-    );
-    // The packaged uninstaller needs a truly offline, pre-telemetry purge
-    // path while this exact signed executable still exists on disk.
-    if let Some(code) = history_runtime::run_offline_purge_if_requested() {
-        return exit_code(code);
-    }
     init_logging();
     let code = dispatch();
-    // The one flush point: every command that returns here gives
-    // already-enqueued telemetry a bounded chance to finish.
-    telemetry::flush_pending(std::time::Duration::from_millis(750));
     exit_code(code)
 }
 
@@ -526,27 +379,14 @@ fn dispatch() -> i32 {
     if let Some(generation) = private_worker::requested_generation() {
         return run_private_worker(generation);
     }
-    if telemetry::run_cli_completion_worker_if_requested()
-        || telemetry::run_lifecycle_worker_if_requested()
-        || telemetry::run_update_event_worker_if_requested()
-    {
-        return 0;
-    }
     broken_pipe::install_for_finite_command_from_argv();
-    maybe_wrap_finite_command();
 
     // Finite commands run on the main thread and never reach
     // `run_long_lived`, so `list-tools` / `describe` / `call` exit cleanly
     // without starting the overlay or NSApplication. They create their own
     // tokio runtimes, so none of this runs inside one.
     let command = cli::parse_command();
-    if !telemetry::is_wrapped_cli_child() && !matches!(&command, cli::Command::Telemetry(_)) {
-        telemetry::spawn_first_run_registration_worker();
-    }
     match command {
-        cli::Command::Telemetry(command) => {
-            run_telemetry_command(command);
-        }
         cli::Command::ListTools => {
             let tools = inspect_tools_without_runtime();
             cli::run_list_tools(&tools);
@@ -554,28 +394,6 @@ fn dispatch() -> i32 {
         cli::Command::Describe(name) => {
             let tools = inspect_tools_without_runtime();
             cli::run_describe(&tools, &name);
-        }
-        cli::Command::McpConfig { client, no_skills } => {
-            cli::run_mcp_config(client.as_deref(), no_skills);
-        }
-        cli::Command::Connect {
-            clients,
-            dry_run,
-            replace,
-            json,
-        } => {
-            connect::run_connect(
-                &clients,
-                &inspect_tools_without_runtime(),
-                dry_run,
-                replace,
-                json,
-            );
-        }
-        cli::Command::Manifest { pretty } => {
-            // Surface 8: machine-readable CLI manifest. Read-only — no
-            // registry build needed, no daemon contact.
-            cli::run_manifest(pretty);
         }
         cli::Command::Call {
             tool,
@@ -596,7 +414,6 @@ fn dispatch() -> i32 {
             no_permissions_gate,
             no_automation_prompts,
             grants,
-            experimental_history,
         } => {
             // Claim the socket before building the desktop runtime, so from
             // here on `stop` and `status` see this launch as starting. A
@@ -616,31 +433,7 @@ fn dispatch() -> i32 {
             }
             responsibility::reexec_disclaimed_if_needed(socket_lock.as_ref());
             responsibility::warn_if_unbundled();
-            if let Err(error) = history_runtime::configure_admission(history_admission_requested(
-                experimental_history,
-                history_runtime::preview_admitted_preference(),
-            )) {
-                eprintln!("cua-driver: Computer History admission error: {error}");
-                return 1;
-            }
-            history_runtime::configure_daemon_launch_state(
-                permission_mode.as_deref(),
-                dangerously_bypass_approvals,
-                capability_manifest.as_deref(),
-                approve_capability_manifest,
-                no_permissions_gate,
-                no_automation_prompts,
-                &grants,
-            );
             let gate = Platform::serve_preflight(no_permissions_gate, no_automation_prompts);
-            telemetry::capture_start(
-                telemetry::event::SERVE_START_LEGACY,
-                telemetry::Transport::Daemon,
-            );
-            // Long-running daemon — kick off the background update check
-            // before any blocking work so the banner can land on stderr
-            // early in the serve lifecycle.
-            version_check::maybe_announce_update();
 
             // The daemon performs clicks and AX presses, so it owns the
             // agent-cursor overlay; the MCP proxy never renders.
@@ -696,94 +489,11 @@ fn dispatch() -> i32 {
             let sp = socket.unwrap_or_else(serve::default_socket_path);
             serve::run_sessions_list_cmd(&sp, json);
         }
-        cli::Command::Recording {
-            subcommand,
-            args,
-            socket,
-        } => {
-            cli::run_recording_cmd(&subcommand, &args, socket.as_deref());
-        }
-        cli::Command::History {
-            subcommand,
-            args,
-            socket,
-            json,
-            confirmed,
-        } => {
-            cli::run_history_cmd(&subcommand, &args, socket.as_deref(), json, confirmed);
-        }
-        cli::Command::DumpDocs { pretty, doc_type } => {
-            let tools = inspect_tools_without_runtime();
-            cli::run_dump_docs_with_type(&tools, pretty, &doc_type);
-        }
-        cli::Command::Update { apply, json } => {
-            cli::run_update_cmd(apply, json);
-        }
-        cli::Command::CheckUpdate { json, no_cache } => {
-            cli::run_check_update_cmd(json, no_cache);
-        }
-        cli::Command::Channel {
-            subcommand,
-            value,
-            json,
-        } => {
-            cli::run_channel_cmd(&subcommand, value.as_deref(), json);
-        }
-        cli::Command::Doctor { json, fix } => {
-            // Long-running interactive entry point — kick off the
-            // background "new version available?" check so the banner
-            // can land on stderr if the user is on an outdated install.
-            // Skip the banner in --json mode so output stays parseable.
-            if !json {
-                version_check::maybe_announce_update();
-            }
-            cli::run_doctor_cmd(json, fix);
-        }
-        cli::Command::Diagnose => {
-            cli::run_diagnose_cmd();
-        }
-        cli::Command::Test { json } => {
-            return selftest::run_cmd(json);
-        }
         cli::Command::Permissions { subcommand, json } => {
             cli::run_permissions_cmd(&subcommand, json);
         }
-        cli::Command::PermissionsVnc { args } => {
-            vnc_cli::run(&args);
-        }
-        cli::Command::Autostart { subcommand } => {
-            autostart::run_autostart_cmd(&subcommand);
-        }
-        cli::Command::KwinCapture {
-            subcommand,
-            override_portal_deny,
-        } => {
-            cli::run_kwin_capture_cmd(&subcommand, override_portal_deny);
-        }
-        cli::Command::Skills { subcommand, flags } => {
-            skills::run(&subcommand, &flags);
-        }
-        cli::Command::Extension { args } => {
-            extension_manager::run(&args);
-        }
-        cli::Command::Perception { args } => {
-            perception_cli::run(&args);
-        }
         cli::Command::CursorTheme { args } => {
             run_cursor_theme_command(&args);
-        }
-        cli::Command::Config {
-            subcommand,
-            key,
-            value,
-            socket,
-        } => {
-            cli::run_config_cmd(
-                subcommand.as_deref(),
-                key.as_deref(),
-                value.as_deref(),
-                socket.as_deref(),
-            );
         }
         cli::Command::Mcp {
             socket,
@@ -823,34 +533,10 @@ fn run_mcp(
     grants: &[String],
     text_only: bool,
 ) -> anyhow::Result<()> {
-    let startup_started = std::time::Instant::now();
-    // Typed envelopes are answered or relayed outside the stdio loops that
-    // enforce `--text-only`, so combining them could let an image through.
-    if text_only && crate::mcp_envelope::configured()? {
-        anyhow::bail!("--text-only cannot be combined with CUA_DRIVER_MCP_ENVELOPES=1");
-    }
-    // Long-running MCP proxy — kick off the background update check
-    // before connecting to or launching the daemon.
-    version_check::maybe_announce_update();
     if mcp_uses_direct_runtime(socket.as_deref(), direct)? {
         configure_startup_permission_mode(None, false, None, false, grants)?;
-        telemetry::capture_mcp_startup_completed(
-            "sdk_owned_runtime",
-            "not_applicable",
-            true,
-            "none",
-            startup_started.elapsed(),
-        );
         run_mcp_direct(text_only)
     } else {
-        cli::run_mcp_via_daemon_proxy(socket, grants, text_only, |daemon, success, reason| {
-            telemetry::capture_mcp_startup_completed(
-                "daemon_proxy",
-                daemon.telemetry_value(),
-                success,
-                reason,
-                startup_started.elapsed(),
-            )
-        })
+        cli::run_mcp_via_daemon_proxy(socket, grants, text_only)
     }
 }

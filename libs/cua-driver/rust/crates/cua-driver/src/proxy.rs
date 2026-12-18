@@ -51,16 +51,6 @@ pub async fn run_direct(
     cua_driver_core::authorization::validate_startup_authorization()?;
     validate_configured_policy()?;
     let sdk = crate::sdk_adapter::SdkAdapter::load(driver.clone()).await?;
-    if crate::mcp_envelope::configured()? {
-        let result = crate::mcp_envelope::run(
-            sdk.clone(),
-            BufReader::new(tokio::io::stdin()),
-            tokio::io::stdout(),
-        )
-        .await;
-        sdk.shutdown().await.map_err(anyhow::Error::msg)?;
-        return result;
-    }
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
@@ -217,10 +207,6 @@ pub async fn run_proxy(
 ) -> anyhow::Result<()> {
     validate_configured_policy()?;
     check_compatibility(&socket_path).await?;
-    if crate::mcp_envelope::configured()? {
-        return crate::mcp_envelope::proxy(&socket_path).await;
-    }
-
     let session = DaemonSession::open(&socket_path).await?;
     run_proxy_io(
         BufReader::new(tokio::io::stdin()),
@@ -232,7 +218,7 @@ pub async fn run_proxy(
             let path = socket_path.clone();
             let grants = grants.to_vec();
             tokio::task::spawn_blocking(move || {
-                crate::cli::ensure_mcp_daemon(&path, &grants, |_, _, _| {})
+                crate::cli::ensure_mcp_daemon(&path, &grants)
             })
             .await??;
             check_compatibility(&socket_path).await?;
