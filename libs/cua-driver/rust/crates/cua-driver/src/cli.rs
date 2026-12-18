@@ -7,18 +7,15 @@
 //!
 //!   cua-driver                              → mcp server (default)
 //!   cua-driver mcp                          → mcp server (explicit)
-//!   cua-driver list-tools                   → print all tool names + descriptions
-//!   cua-driver describe <tool>              → print tool schema
 //!   cua-driver call <tool> [json-args]      → invoke tool, print result
-//!   cua-driver <tool> [json-args]           → shorthand for call (snake_case names)
-//!   cua-driver perception parse ...         → parse a local PNG without action authority
+//!   cua-driver <tool> [json-args]           → shorthand for call
 //!
-//! Cursor-overlay flags (--cursor-theme, --no-overlay, etc.) are consumed by
-//! `CursorConfig::from_args()` and are ignored here.
+//! Cursor-overlay flags are also read by `CursorConfig::from_args()`.
 
 use std::process;
 
 /// Which CLI command was requested.
+#[derive(Debug)]
 pub enum Command {
     Mcp {
         /// Select an explicit daemon socket/pipe path. Without one, Windows
@@ -35,7 +32,6 @@ pub enum Command {
         text_only: bool,
     },
     ListTools,
-    Describe(String),
     Call {
         tool: String,
         json_args: Option<serde_json::Value>,
@@ -74,152 +70,185 @@ pub enum Command {
         socket: Option<String>,
         expected_pid: Option<u32>,
     },
-    Revoke {
-        socket: Option<String>,
-        session: Option<String>,
-        all: bool,
-    },
     Status {
         socket: Option<String>,
         pid_file: Option<String>,
     },
-    /// `cua-driver sessions list [--json]` — content-free operator view of
-    /// the live sessions owned by the selected daemon runtime.
-    Sessions {
-        json: bool,
-        socket: Option<String>,
-    },
-    /// `cua-driver permissions status|grant [--json]` — report TCC status
-    /// (with source attribution + a live capture probe) or raise the
-    /// correctly-attributed grant by launching CuaDriver via LaunchServices.
+    /// Report OS permission status or request grants via LaunchServices.
     Permissions {
         subcommand: String,
         json: bool,
     },
-    /// Trusted local cursor-theme authoring and installation workflow. The
-    /// actual parser/compiler is a separate short-lived executable so Lottie,
-    /// ZIP, and JSON are not linked into the privileged daemon.
-    CursorTheme {
-        args: Vec<String>,
-    },
 }
 
-/// Flags whose next token is a value (not a subcommand).
-/// We skip both the flag and its value when scanning for the subcommand.
-const VALUE_FLAGS: &[&str] = &[
+// CursorConfig reads these flags directly from argv for runtime commands.
+const CURSOR_VALUES: &[&str] = &[
     "--cursor-theme",
     "--cursor-reduced-motion",
     "--glide-ms",
     "--dwell-ms",
     "--idle-hide-ms",
-    "--screenshot-out-file",
-    "--client",
-    "--socket",
-    "--permission-mode",
-    "--grant",
-    "--capability-manifest",
-    "--pid-file",
-    "--expected-pid",
-    "--type",
-    "--host-bundle-id",
-    "--pid",
-    "--strategy",
-    "--window-id",
-    "--session",
-    "--profile-mode",
-    "--profile-name",
-    "--archive",
-    "--image",
-    "--capture",
-    // Removed picture-in-picture preview: `--experimental-pip` and
-    // `--experimental-pip-geometry WxH` are still accepted and ignored for
-    // one release so existing launch configs keep working. The geometry
-    // flag takes a value, so it must stay listed here.
-    "--experimental-pip-geometry",
-    // `cursor motion` options.
-    "--style",
-    "--timing",
-    "--effects",
-    // `permissions vnc` options.
-    "--server",
-    "--label",
 ];
-
-/// Authorization selectors are trusted-daemon startup inputs. Direct MCP
-/// accepts their environment-variable equivalents, while a daemon-backed MCP
-/// client inherits the already-fixed profile through `--socket`. Silently
-/// consuming these flags on `mcp` would leave the default profile active while
-/// telling the operator nothing.
-const SERVE_ONLY_AUTHORIZATION_FLAGS: &[&str] = &[
+const SERVE_VALUES: &[&str] = &[
+    "--socket",
+    "--pid-file",
     "--permission-mode",
     "--capability-manifest",
+    "--grant",
+    "--host-bundle-id",
+];
+const MCP_VALUES: &[&str] = &["--socket", "--grant", "--host-bundle-id"];
+const SERVE_AUTH_FLAGS: &[&str] = &[
     "--approve-capability-manifest",
     "--dangerously-bypass-approvals",
     "--no-permissions-gate",
     "--no-automation-prompts",
 ];
+const SERVE_FLAGS: &[&str] = &["--embedded", "--parent-liveness-stdio", "--no-overlay"];
+const MCP_FLAGS: &[&str] = &["--embedded", "--direct", "--text-only", "--no-overlay"];
+const STOP_VALUES: &[&str] = &["--socket", "--expected-pid"];
+const STATUS_VALUES: &[&str] = &["--socket", "--pid-file"];
+const CALL_VALUES: &[&str] = &["--socket", "--screenshot-out-file"];
 
-/// Options that were removed, each with what to do instead. Passing one fails
-/// with that message rather than being ignored or reported as unknown.
-const REMOVED_OPTIONS: &[(&str, &str)] = &[
-    (
-        "--session-policy",
-        "use `cua-driver serve --capability-manifest <path>` instead",
-    ),
-    (
-        "--approve-session-policy",
-        "use `cua-driver serve --approve-capability-manifest` instead",
-    ),
-    (
-        "--claude-code-computer-use-compat",
-        "it had no effect on the tool surface. Remove it and register the server as plain `cua-driver mcp` (see \"Claude Code registration\" in the Cua Driver README, or run `cua-driver mcp-config --client claude`)",
-    ),
-];
+fn is_option(arg: &str) -> bool {
+    arg.starts_with('-') && arg != "-" && arg.parse::<f64>().is_err()
+}
+
+fn is_launch_services_serial(arg: &str) -> bool {
+    arg.strip_prefix("-psn_")
+        .and_then(|serial| serial.split_once('_'))
+        .is_some_and(|(high, low)| {
+            [high, low]
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+#[derive(Default)]
+struct CliArgs<'a> {
+    positionals: Vec<&'a str>,
+    options: Vec<(&'a str, Option<&'a str>)>,
+}
+
+impl<'a> CliArgs<'a> {
+    fn scan(args: &'a [String]) -> Result<Self, String> {
+        let mut parsed = Self::default();
+        let mut args = args.iter().map(String::as_str).peekable();
+        while let Some(arg) = args.next() {
+            if !is_option(arg) {
+                parsed.positionals.push(arg);
+                continue;
+            }
+            if is_launch_services_serial(arg) {
+                continue;
+            }
+            let (flag, inline) = arg
+                .split_once('=')
+                .map_or((arg, None), |(name, value)| (name, Some(value)));
+            let takes_value = [
+                CURSOR_VALUES,
+                SERVE_VALUES,
+                MCP_VALUES,
+                STOP_VALUES,
+                STATUS_VALUES,
+                CALL_VALUES,
+            ]
+            .iter()
+            .any(|values| values.contains(&flag));
+            let value = if takes_value {
+                if inline.is_some() && CURSOR_VALUES.contains(&flag) {
+                    return Err(format!("{flag} requires a separate value"));
+                }
+                let value = match inline {
+                    Some(value) => value,
+                    None if args.peek().is_some_and(|value| !is_option(value)) => {
+                        args.next().expect("peeked value")
+                    }
+                    None => return Err(format!("option '{flag}' needs a value")),
+                };
+                if value.is_empty() {
+                    return Err(format!("option '{flag}' needs a value"));
+                }
+                Some(value)
+            } else {
+                inline
+            };
+            parsed.options.push((flag, value));
+        }
+        Ok(parsed)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.options.contains(&(name, None))
+    }
+
+    fn value(&self, name: &str) -> Option<String> {
+        self.values(name).next()
+    }
+
+    fn values(&self, name: &str) -> impl Iterator<Item = String> + '_ {
+        let name = name.to_owned();
+        self.options.iter().filter_map(move |&(flag, value)| {
+            (flag == name).then_some(value).flatten().map(str::to_owned)
+        })
+    }
+
+    fn check_options(&self, command: &str) -> Result<(), String> {
+        let (values, switches): (&[&str], &[&str]) = match command {
+            "serve" => (SERVE_VALUES, SERVE_FLAGS),
+            "mcp" => (MCP_VALUES, MCP_FLAGS),
+            "stop" => (STOP_VALUES, &[]),
+            "status" => (STATUS_VALUES, &[]),
+            // Historical spelling accepted by hosted launch scripts. The
+            // permissions command uses the default driver identity and socket.
+            "permissions" => (&["--socket"], &["--json"]),
+            "list-tools" => (&[], &[]),
+            _ => (CALL_VALUES, &["--text"]),
+        };
+        for &(flag, value) in &self.options {
+            let is_serve_auth = SERVE_AUTH_FLAGS.contains(&flag)
+                || matches!(flag, "--permission-mode" | "--capability-manifest");
+            if command == "mcp" && is_serve_auth {
+                return Err(format!(
+                    "cua-driver mcp does not accept {flag}; authorization flags belong to `cua-driver serve`."
+                ));
+            }
+            let allowed = if value.is_some() {
+                values.contains(&flag)
+                    || (matches!(command, "serve" | "mcp") && CURSOR_VALUES.contains(&flag))
+            } else {
+                switches.contains(&flag) || (command == "serve" && SERVE_AUTH_FLAGS.contains(&flag))
+            };
+            if !allowed {
+                return Err(format!(
+                    "cua-driver {command}: unknown option '{flag}'. Run `cua-driver --help` for usage."
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 fn removed_option_error(args: &[String]) -> Option<String> {
-    REMOVED_OPTIONS.iter().find_map(|(flag, instead)| {
+    [
+        (
+            "--session-policy",
+            "use `cua-driver serve --capability-manifest <path>` instead",
+        ),
+        (
+            "--approve-session-policy",
+            "use `cua-driver serve --approve-capability-manifest` instead",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(flag, instead)| {
         args.iter()
-            .any(|arg| {
-                arg == flag
-                    || arg
-                        .strip_prefix(flag)
-                        .is_some_and(|remainder| remainder.starts_with('='))
-            })
+            .any(|arg| arg == flag || arg.split_once('=').is_some_and(|(name, _)| name == flag))
             .then(|| format!("cua-driver: {flag} was removed; {instead}."))
     })
 }
 
-fn serve_only_authorization_flag(args: &[String]) -> Option<&'static str> {
-    SERVE_ONLY_AUTHORIZATION_FLAGS.iter().copied().find(|flag| {
-        args.iter().any(|arg| {
-            arg == flag
-                || arg
-                    .strip_prefix(flag)
-                    .is_some_and(|remainder| remainder.starts_with('='))
-        })
-    })
-}
-
-fn positional_args(args: &[String]) -> Vec<&str> {
-    let mut positionals = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = args[index].as_str();
-        if VALUE_FLAGS.contains(&arg) {
-            index += 2;
-        } else if arg.starts_with('-') {
-            index += 1;
-        } else {
-            positionals.push(arg);
-            index += 1;
-        }
-    }
-    positionals
-}
-
-/// True when argv runs a long-lived transport rather than a finite command:
-/// `mcp`, `serve`, or a bare invocation (which runs MCP). `--help` and
-/// `--version` always print and exit, so they are finite.
+/// True only for a valid long-lived command (serve, MCP, or bare invocation).
 pub fn is_long_lived_transport_command(args: &[String]) -> bool {
     if args
         .iter()
@@ -227,329 +256,152 @@ pub fn is_long_lived_transport_command(args: &[String]) -> bool {
     {
         return false;
     }
-    matches!(
-        positional_args(args).first().copied(),
-        None | Some("mcp" | "serve")
-    )
+    CliArgs::scan(args).is_ok_and(|args| {
+        let command = args.positionals.first().copied().unwrap_or("mcp");
+        matches!(command, "mcp" | "serve") && args.check_options(command).is_ok()
+    })
 }
 
-/// Parse the first non-flag positional argument from argv to determine which
-/// subcommand to run.  Cursor-overlay flags are consumed by `CursorConfig`
-/// independently; we only care about the first non-`--` arg here.
 pub fn parse_command() -> Command {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-
-    if let Some(error) = removed_option_error(&args) {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(error) = removed_option_error(&argv) {
         eprintln!("{error}");
         process::exit(64);
     }
-
-    // Handle --version / -V before any other parsing so they are never
-    // silently stripped as "bare flags" and swallowed by MCP mode.
-    if args.iter().any(|a| a == "--version" || a == "-V") {
+    if argv.iter().any(|a| a == "--version" || a == "-V") {
         println!("cua-driver {}", env!("CARGO_PKG_VERSION"));
-        std::process::exit(0);
+        process::exit(0);
     }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if argv.iter().any(|a| a == "--help" || a == "-h") {
         println!("cua-driver {}", env!("CARGO_PKG_VERSION"));
         println!("Usage: cua-driver [SUBCOMMAND] [OPTIONS]");
-        println!("Subcommands: mcp, serve, stop, status, sessions, revoke, list-tools, describe, call, permissions, cursor-theme");
+        println!("Subcommands: mcp, serve, stop, status, list-tools, call, permissions");
         println!();
         println!("  serve [--socket <path>] [--grant existing-profile] [--no-overlay] [--cursor-theme <id>]");
         println!("  stop [--socket <path>]");
         println!("  permissions status|grant [--json]");
         println!("  call <tool> [json-args] [--text] [--screenshot-out-file <path>]");
         println!("  mcp [--socket <path>] [--direct] [--text-only] [--grant <grant>]");
-        std::process::exit(0);
+        process::exit(0);
     }
+    let args = CliArgs::scan(&argv).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        process::exit(64);
+    });
+    let mut command = parse_args(&args).unwrap_or_else(|(code, error)| {
+        eprintln!("{error}");
+        process::exit(code);
+    });
 
-    // Collect named flag values we care about.
-    let screenshot_out_file = flag_value(&args, "--screenshot-out-file");
-    let text_output = args.iter().any(|a| a == "--text");
-    let socket = flag_value(&args, "--socket");
-    let approval_session = flag_value(&args, "--session");
-    let grants = flag_values(&args, "--grant");
-
-    // `--embedded` / `--host-bundle-id` export to the environment rather
-    // than threading through `Command`: all consumers read
-    // `cua_driver_core::embedded_mode()` and children inherit the mode.
-    if args.iter().any(|a| a == "--embedded") {
+    if args.positionals.is_empty() {
+        use std::io::IsTerminal as _;
+        if std::io::stdin().is_terminal() {
+            println!("Bare invocation runs the MCP server. Try `cua-driver --help` for CLI usage.");
+            process::exit(0);
+        }
+    }
+    // Trusted host startup settings are shared with child processes.
+    if args.has("--embedded") {
         std::env::set_var(cua_driver_core::EMBEDDED_ENV, "1");
     }
-    if let Some(id) = flag_value(&args, "--host-bundle-id") {
+    if let Some(id) = args.value("--host-bundle-id") {
         std::env::set_var(cua_driver_core::HOST_BUNDLE_ID_ENV, id);
     }
-    // Internal host/daemon lifetime contract. The daemon reads from a
-    // dedicated inherited stdin pipe and shuts down on EOF. The core helper
-    // additionally requires embedded mode, so this can never reinterpret an
-    // ordinary MCP proxy's JSON-RPC stdin.
-    if args.iter().any(|a| a == "--parent-liveness-stdio") {
+    if args.has("--parent-liveness-stdio") {
         std::env::set_var(cua_driver_core::PARENT_LIVENESS_STDIN_ENV, "1");
     }
-
-    // Strip cursor-overlay flags (and their values) to expose the subcommand.
-    let mut positionals: Vec<&str> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if VALUE_FLAGS.contains(&a) {
-            i += 2; // skip flag + value
-        } else if a.starts_with('-') {
-            i += 1; // skip bare flag
-        } else {
-            positionals.push(a);
-            i += 1;
+    if let Command::Call { json_args, .. } = &mut command {
+        if json_args.is_none() {
+            *json_args = read_stdin_json();
         }
     }
+    command
+}
 
-    let expected_stop_pid = parse_expected_stop_pid(&args, positionals.first().copied());
-
-    if matches!(positionals.first().copied(), None | Some("mcp")) {
-        if let Some(flag) = serve_only_authorization_flag(&args) {
-            eprintln!("cua-driver mcp does not accept {flag}; authorization flags belong to `cua-driver serve`.");
-            if flag == "--no-automation-prompts" {
-                eprintln!("Start `cua-driver serve --no-automation-prompts` before connecting MCP; an auto-started daemon does not enable this protection.");
-            }
-            eprintln!("For direct MCP authorization, use CUA_DRIVER_PERMISSION_MODE and the related CUA_DRIVER_* environment variables.");
-            eprintln!("Otherwise start a configured daemon and connect with `cua-driver mcp --socket <path>`." );
-            process::exit(64);
-        }
+/// Parse arguments without reading stdin, setting environment variables, or
+/// performing any work on behalf of the selected command.
+fn parse_args(args: &CliArgs<'_>) -> Result<Command, (i32, String)> {
+    let (command, rest) = args
+        .positionals
+        .split_first()
+        .map_or(("mcp", &[][..]), |(cmd, rest)| (*cmd, rest));
+    args.check_options(command).map_err(|error| (64, error))?;
+    let usage = |message: &str| (64, format!("cua-driver {command}: {message}"));
+    let socket = args.value("--socket");
+    if matches!(command, "mcp" | "list-tools" | "serve" | "stop" | "status") && !rest.is_empty() {
+        return Err(usage("unexpected positional argument"));
     }
-
-    let mut pos = positionals.into_iter();
-    match pos.next() {
-        None => {
-            // Bare `cua-driver` defaults to MCP, which reads JSON-RPC from
-            // stdin forever. From a terminal that looks like a hang. If
-            // stdin is a TTY (i.e. interactive shell, no client piping
-            // stdio), surface a hint and exit. Piped / redirected stdin —
-            // the normal MCP client case — falls through to MCP mode.
-            // Explicit `cua-driver mcp` bypasses the check entirely.
-            use std::io::IsTerminal as _;
-            if std::io::stdin().is_terminal() {
-                eprintln!("cua-driver: bare invocation defaults to the MCP server, which reads");
-                eprintln!("JSON-RPC from stdin. From a terminal that looks like a hang.");
-                eprintln!();
-                eprintln!("You probably meant one of:");
-                eprintln!("  cua-driver list-tools                           # available tools");
-                eprintln!("  cua-driver status                               # check the daemon");
-                eprintln!("  cua-driver --help                               # everything else");
-                eprintln!();
-                eprintln!("To run the MCP server explicitly (and pipe JSON-RPC by hand):");
-                eprintln!("  cua-driver mcp");
-                std::process::exit(0);
-            }
-            Command::Mcp {
-                socket: socket.clone(),
-                direct: args.iter().any(|a| a == "--direct"),
-                grants: grants.clone(),
-                text_only: args.iter().any(|a| a == "--text-only"),
+    Ok(match command {
+        "mcp" => Command::Mcp {
+            socket,
+            direct: args.has("--direct"),
+            grants: args.values("--grant").collect(),
+            text_only: args.has("--text-only"),
+        },
+        "list-tools" => Command::ListTools,
+        "serve" => Command::Serve {
+            socket,
+            pid_file: args.value("--pid-file"),
+            permission_mode: args.value("--permission-mode"),
+            dangerously_bypass_approvals: args.has("--dangerously-bypass-approvals"),
+            capability_manifest: args.value("--capability-manifest"),
+            approve_capability_manifest: args.has("--approve-capability-manifest"),
+            no_permissions_gate: args.has("--no-permissions-gate"),
+            no_automation_prompts: args.has("--no-automation-prompts"),
+            grants: args.values("--grant").collect(),
+        },
+        "stop" => Command::Stop {
+            socket,
+            expected_pid: args
+                .value("--expected-pid")
+                .map(|raw| {
+                    raw.parse::<u32>()
+                        .ok()
+                        .filter(|&pid| pid > 0)
+                        .ok_or_else(|| usage("--expected-pid requires a positive integer PID"))
+                })
+                .transpose()?,
+        },
+        "status" => Command::Status {
+            socket,
+            pid_file: args.value("--pid-file"),
+        },
+        "permissions" => {
+            let subcommand = match rest {
+                [] | ["status"] => "status",
+                ["grant"] => "grant",
+                _ => return Err(usage("expected 'status' or 'grant'")),
+            };
+            Command::Permissions {
+                subcommand: subcommand.to_owned(),
+                json: args.has("--json"),
             }
         }
-        Some("mcp") => Command::Mcp {
-            socket: socket.clone(),
-            direct: args.iter().any(|a| a == "--direct"),
-            grants: grants.clone(),
-            text_only: args.iter().any(|a| a == "--text-only"),
-        },
-        Some("list-tools") => Command::ListTools,
-        Some("serve") => Command::Serve {
-            socket,
-            pid_file: flag_value(&args, "--pid-file"),
-            permission_mode: flag_value(&args, "--permission-mode"),
-            dangerously_bypass_approvals: args
-                .iter()
-                .any(|a| a == "--dangerously-bypass-approvals"),
-            capability_manifest: flag_value(&args, "--capability-manifest"),
-            approve_capability_manifest: args.iter().any(|a| a == "--approve-capability-manifest"),
-            // Bare flag — present anywhere on argv counts as "skip the gate".
-            no_permissions_gate: args.iter().any(|a| a == "--no-permissions-gate"),
-            no_automation_prompts: args.iter().any(|a| a == "--no-automation-prompts"),
-            grants,
-        },
-        Some("stop") => Command::Stop {
-            socket,
-            expected_pid: expected_stop_pid,
-        },
-        Some("revoke") => {
-            let all = args.iter().any(|a| a == "--all");
-            if all == approval_session.is_some() {
-                eprintln!("revoke requires exactly one of --session <id> or --all");
-                process::exit(64);
-            }
-            Command::Revoke {
-                socket,
-                session: approval_session,
-                all,
-            }
-        }
-        Some("status") => Command::Status {
-            socket,
-            pid_file: flag_value(&args, "--pid-file"),
-        },
-        Some("sessions") => {
-            let subcommand = pos.next().unwrap_or("list");
-            if subcommand != "list" {
-                eprintln!("Unknown sessions subcommand '{subcommand}'. Valid: list");
-                process::exit(64);
-            }
-            Command::Sessions {
-                json: args.iter().any(|arg| arg == "--json"),
+        tool_or_call => {
+            let (tool, rest) = if tool_or_call == "call" {
+                let (tool, rest) = rest
+                    .split_first()
+                    .ok_or_else(|| usage("expected a tool name"))?;
+                (*tool, rest)
+            } else {
+                (tool_or_call, rest)
+            };
+            let json_args = match rest {
+                [] => None,
+                [json] => Some(serde_json::from_str(json).map_err(|error| (2, format!(
+                    "cua-driver {command}: positional JSON did not parse: {error}. Pass the JSON on stdin if your shell strips quotes."
+                )))?),
+                _ => return Err(usage("expected at most one JSON argument")),
+            };
+            Command::Call {
+                tool: tool.to_owned(),
+                json_args,
+                screenshot_out_file: args.value("--screenshot-out-file"),
+                text: args.has("--text"),
                 socket,
             }
         }
-        Some("permissions") => {
-            let subcommand = pos.next().unwrap_or("status").to_string();
-            let json = args.iter().any(|a| a == "--json");
-            Command::Permissions { subcommand, json }
-        }
-        Some("describe") => {
-            let name = pos.next().unwrap_or("").to_string();
-            Command::Describe(name)
-        }
-        Some("call") => {
-            let tool = pos.next().unwrap_or("").to_string();
-            // Differentiate "no positional arg" (fall back to stdin) from
-            // "positional arg given but didn't parse as JSON" (surface the
-            // error instead of silently falling back to stdin and letting
-            // the tool's required-field validator emit a misleading
-            // "missing field X" later). See #1637.
-            //
-            // The common cause of an unparseable positional arg is
-            // PowerShell 5.1's native-command-arg quote-stripping on
-            // multi-field JSON — `'{"a":1,"b":2}'` arrives as `{a:1,b:2}`
-            // which serde_json rejects. The error message points users at
-            // the stdin-pipe workaround.
-            let json_args = match pos.next() {
-                Some(s) => match serde_json::from_str(s) {
-                    Ok(v) => Some(v),
-                    Err(e) => {
-                        eprintln!(
-                            "error: positional JSON arg to 'cua-driver call' did not parse: {e}"
-                        );
-                        eprintln!("       received: {s}");
-                        eprintln!();
-                        eprintln!("hint: PowerShell 5.1 strips quotes around JSON field names in");
-                        eprintln!("      multi-field args. Pipe the JSON via stdin instead:");
-                        eprintln!(
-                            "        '{{\"pid\":1234,\"window_id\":5678}}' | cua-driver call {}",
-                            tool
-                        );
-                        eprintln!();
-                        eprintln!("      Or use PowerShell 7+ (pwsh) which preserves the quotes.");
-                        process::exit(2);
-                    }
-                },
-                None => read_stdin_json(),
-            };
-            Command::Call {
-                tool,
-                json_args,
-                screenshot_out_file,
-                text: text_output,
-                socket: socket.clone(),
-            }
-        }
-        Some("cursor-theme") => {
-            let index = args
-                .iter()
-                .position(|value| value == "cursor-theme")
-                .expect("cursor-theme positional is present");
-            Command::CursorTheme {
-                args: args[index + 1..].to_vec(),
-            }
-        }
-        Some(first) => {
-            // Implicit call: unrecognised first positional → treat as tool name.
-            // Same parse-error handling as the explicit `call` branch above. See #1637.
-            let tool = first.to_string();
-            let json_args = match pos.next() {
-                Some(s) => match serde_json::from_str(s) {
-                    Ok(v) => Some(v),
-                    Err(e) => {
-                        eprintln!(
-                            "error: positional JSON arg to 'cua-driver {tool}' did not parse: {e}"
-                        );
-                        eprintln!("       received: {s}");
-                        eprintln!();
-                        eprintln!("hint: PowerShell 5.1 strips quotes around JSON field names in");
-                        eprintln!("      multi-field args. Pipe the JSON via stdin instead:");
-                        eprintln!(
-                            "        '{{\"pid\":1234,\"window_id\":5678}}' | cua-driver {}",
-                            tool
-                        );
-                        eprintln!();
-                        eprintln!("      Or use PowerShell 7+ (pwsh) which preserves the quotes.");
-                        process::exit(2);
-                    }
-                },
-                None => read_stdin_json(),
-            };
-            Command::Call {
-                tool,
-                json_args,
-                screenshot_out_file,
-                text: text_output,
-                socket: socket.clone(),
-            }
-        }
-    }
-}
-
-fn parse_expected_stop_pid(args: &[String], command: Option<&str>) -> Option<u32> {
-    let raw = flag_value(args, "--expected-pid")?;
-    if command != Some("stop") {
-        eprintln!("--expected-pid is valid only with `cua-driver stop`");
-        process::exit(64);
-    }
-    match raw.parse::<u32>() {
-        Ok(pid) if pid != 0 => Some(pid),
-        _ => {
-            eprintln!("--expected-pid requires a positive integer PID");
-            process::exit(64);
-        }
-    }
-}
-
-/// Return the value of `--flag value` from argv, or `None`.
-fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == flag {
-            return it.next().cloned();
-        }
-        // Also handle --flag=value form.
-        if let Some(rest) = a.strip_prefix(flag) {
-            if let Some(val) = rest.strip_prefix('=') {
-                return Some(val.to_owned());
-            }
-        }
-    }
-    None
-}
-
-/// Return every value of a repeatable `--flag value` or `--flag=value`.
-fn flag_values(args: &[String], flag: &str) -> Vec<String> {
-    let mut values = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let argument = &args[index];
-        if argument == flag {
-            if let Some(value) = args.get(index + 1) {
-                values.push(value.clone());
-            }
-            index += 2;
-            continue;
-        }
-        if let Some(value) = argument
-            .strip_prefix(flag)
-            .and_then(|rest| rest.strip_prefix('='))
-        {
-            values.push(value.to_owned());
-        }
-        index += 1;
-    }
-    values
+    })
 }
 
 /// Print all tools in the registry, one per line: `name: first sentence`.
@@ -576,57 +428,6 @@ pub fn run_list_tools(tools_list: &serde_json::Value) {
             println!("{name}");
         } else {
             println!("{name}: {summary}");
-        }
-    }
-}
-
-/// Print a tool's full description and JSON input schema.
-/// Exits 64 (EX_USAGE) if the tool is unknown.
-pub fn run_describe(tools_list: &serde_json::Value, name: &str) {
-    let tools = tools_list
-        .get("tools")
-        .and_then(serde_json::Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    match tools
-        .iter()
-        .find(|tool| tool.get("name").and_then(serde_json::Value::as_str) == Some(name))
-    {
-        None => {
-            eprintln!("Unknown tool: {name}");
-            eprintln!("Available tools:");
-            // Sort alphabetically to match Swift's `printUnknownTool`
-            // (`registry.allTools.map(\.name).sorted()`).
-            let mut names = tools
-                .iter()
-                .filter_map(|tool| tool.get("name").and_then(serde_json::Value::as_str))
-                .collect::<Vec<_>>();
-            names.sort();
-            for n in names {
-                eprintln!("  {n}");
-            }
-            process::exit(64);
-        }
-        Some(tool) => {
-            let description = tool
-                .get("description")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            println!("name: {name}");
-            if !description.is_empty() {
-                print!("\ndescription:\n{description}");
-                if !description.ends_with('\n') {
-                    println!();
-                }
-            }
-            print!("\ninput_schema:\n");
-            let input_schema = tool
-                .get("inputSchema")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({"type": "object"}));
-            let pretty = serde_json::to_string_pretty(&input_schema)
-                .unwrap_or_else(|_| input_schema.to_string());
-            println!("{pretty}");
         }
     }
 }
@@ -835,11 +636,7 @@ fn restart_managed_daemon_if_present(grants: &[String]) -> Result<bool, LaunchDa
 }
 
 #[cfg(target_os = "macos")]
-fn daemon_launch_arguments(
-    app: &str,
-    socket_path: &str,
-    grants: &[String],
-) -> Vec<String> {
+fn daemon_launch_arguments(app: &str, socket_path: &str, grants: &[String]) -> Vec<String> {
     let mut args = vec![
         "-n".to_owned(),
         "-g".to_owned(),
@@ -1278,7 +1075,7 @@ pub fn run_permissions_cmd(subcommand: &str, json: bool) {
         "status" => run_permissions_status(json),
         "grant" => run_permissions_grant(),
         other => {
-            eprintln!("unknown permissions subcommand '{other}'. Valid: status, grant, vnc.");
+            eprintln!("unknown permissions subcommand '{other}'. Valid: status, grant.");
             process::exit(64);
         }
     }

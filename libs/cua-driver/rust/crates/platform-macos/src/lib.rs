@@ -45,7 +45,6 @@ pub mod focus_guard;
 #[cfg(target_os = "macos")]
 pub mod focus_steal;
 #[cfg(target_os = "macos")]
-pub mod history;
 #[cfg(target_os = "macos")]
 pub mod input;
 #[cfg(target_os = "macos")]
@@ -60,7 +59,6 @@ pub mod pointer_shape;
 /// AX role -> cursor shape table for the presence hit-test (pure, every host).
 pub mod pointer_shape_map;
 #[cfg(target_os = "macos")]
-pub mod recording_hooks;
 #[cfg(target_os = "macos")]
 pub mod running_image;
 #[cfg(target_os = "macos")]
@@ -76,7 +74,6 @@ pub mod terminal;
 #[cfg(target_os = "macos")]
 pub mod tools;
 #[cfg(target_os = "macos")]
-pub mod video_sckit;
 #[cfg(target_os = "macos")]
 pub mod virtual_display;
 #[cfg(target_os = "macos")]

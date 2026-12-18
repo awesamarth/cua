@@ -116,14 +116,4 @@ mod tests {
         ));
         assert!(!is_broken_pipe_print_panic("failed printing to stdout"));
     }
-
-    #[cfg(unix)]
-    #[test]
-    fn wrapper_reports_signal_deaths_like_a_shell() {
-        use std::os::unix::process::ExitStatusExt;
-        let status = std::process::ExitStatus::from_raw(libc::SIGPIPE);
-        assert_eq!(shell_exit_code(status), BROKEN_PIPE_EXIT_CODE);
-        let status = std::process::ExitStatus::from_raw(3 << 8);
-        assert_eq!(shell_exit_code(status), 3);
-    }
 }

@@ -217,10 +217,8 @@ pub async fn run_proxy(
         || async {
             let path = socket_path.clone();
             let grants = grants.to_vec();
-            tokio::task::spawn_blocking(move || {
-                crate::cli::ensure_mcp_daemon(&path, &grants)
-            })
-            .await??;
+            tokio::task::spawn_blocking(move || crate::cli::ensure_mcp_daemon(&path, &grants))
+                .await??;
             check_compatibility(&socket_path).await?;
             DaemonSession::open(&socket_path).await
         },
@@ -296,7 +294,7 @@ async fn supervise_control_connection<T>(
 ///
 /// A clean reader EOF must return `Ok(())` promptly. The caller then drops the
 /// persistent control connection, allowing the daemon to reap the MCP session
-/// and its recording, preview, and overlay state (issue #2002).
+/// and its overlay state (issue #2002).
 async fn run_proxy_io<R, W, F>(
     reader: R,
     mut writer: W,

@@ -597,14 +597,12 @@ mod agent_instruction_tests {
     }
 
     #[test]
-    fn initialize_instructions_do_not_send_agents_to_deprecated_history() {
+    fn initialize_instructions_stay_brief() {
         let instructions = initialize_result()["instructions"]
             .as_str()
             .expect("initialize result should carry agent instructions")
             .to_owned();
 
-        assert!(!instructions.contains("history_status"));
-        assert!(!instructions.contains("history_query"));
         assert!(instructions.split_whitespace().count() <= 200);
     }
 }

@@ -119,40 +119,6 @@ fn configure_startup_permission_mode(
     Ok(())
 }
 
-fn run_cursor_theme_command(args: &[String]) -> ! {
-    let executable = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => {
-            eprintln!("cua-driver: cannot locate cursor-theme compiler: {error}");
-            std::process::exit(1);
-        }
-    };
-    // On macOS, current_exe can retain the launch symlink. Find the compiler
-    // beside the actual driver rather than beside its PATH entry.
-    let executable = executable.canonicalize().unwrap_or(executable);
-    let binary_name = if cfg!(target_os = "windows") {
-        "cua-cursor-theme.exe"
-    } else {
-        "cua-cursor-theme"
-    };
-    let sidecar = executable
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join(binary_name);
-    let status = match std::process::Command::new(&sidecar).args(args).status() {
-        Ok(status) => status,
-        Err(error) => {
-            eprintln!(
-                "cua-driver: cursor-theme compiler is unavailable at {}: {error}",
-                sidecar.display()
-            );
-            eprintln!("Reinstall Cua Driver so the matching authoring sidecar is present.");
-            std::process::exit(1);
-        }
-    };
-    std::process::exit(status.code().unwrap_or(1));
-}
-
 // ── Public SDK runtime host ──────────────────────────────────────────────
 
 /// Construct the canonical SDK-owned runtime for the CLI or daemon host.
@@ -171,18 +137,6 @@ fn build_driver(
         authorization_host: None,
         activity_observer: None,
     })
-}
-
-#[cfg(test)]
-fn build_driver_without_cursor() -> Arc<cua_driver_sdk::CuaDriver> {
-    build_driver(
-        cursor_overlay::CursorConfig {
-            enabled: false,
-            ..cursor_overlay::CursorConfig::default()
-        },
-        false,
-    )
-    .expect("test host requires an available desktop runtime")
 }
 
 /// Load the canonical SDK inventory without constructing an action runtime.
@@ -352,8 +306,7 @@ mod mcp_runtime_selection_tests {
         assert!(mcp_uses_direct_runtime_for(false, None, true, true).unwrap());
         assert!(mcp_uses_direct_runtime_for(true, None, true, true).unwrap());
         assert!(mcp_uses_direct_runtime_for(true, None, false, true).unwrap());
-        let error =
-            mcp_uses_direct_runtime_for(false, Some("service"), true, true).unwrap_err();
+        let error = mcp_uses_direct_runtime_for(false, Some("service"), true, true).unwrap_err();
         assert!(error.to_string().contains("mutually exclusive"));
     }
 }
@@ -382,7 +335,7 @@ fn dispatch() -> i32 {
     broken_pipe::install_for_finite_command_from_argv();
 
     // Finite commands run on the main thread and never reach
-    // `run_long_lived`, so `list-tools` / `describe` / `call` exit cleanly
+    // `run_long_lived`, so `list-tools` and `call` exit cleanly
     // without starting the overlay or NSApplication. They create their own
     // tokio runtimes, so none of this runs inside one.
     let command = cli::parse_command();
@@ -390,10 +343,6 @@ fn dispatch() -> i32 {
         cli::Command::ListTools => {
             let tools = inspect_tools_without_runtime();
             cli::run_list_tools(&tools);
-        }
-        cli::Command::Describe(name) => {
-            let tools = inspect_tools_without_runtime();
-            cli::run_describe(&tools, &name);
         }
         cli::Command::Call {
             tool,
@@ -473,27 +422,12 @@ fn dispatch() -> i32 {
                 None => serve::run_stop_cmd(&sp),
             }
         }
-        cli::Command::Revoke {
-            socket,
-            session,
-            all,
-        } => {
-            let sp = socket.unwrap_or_else(serve::default_socket_path);
-            serve::run_revoke_cmd(&sp, session.as_deref(), all);
-        }
         cli::Command::Status { socket, pid_file } => {
             let sp = socket.unwrap_or_else(serve::default_socket_path);
             serve::run_status_cmd(&sp, pid_file.as_deref());
         }
-        cli::Command::Sessions { json, socket } => {
-            let sp = socket.unwrap_or_else(serve::default_socket_path);
-            serve::run_sessions_list_cmd(&sp, json);
-        }
         cli::Command::Permissions { subcommand, json } => {
             cli::run_permissions_cmd(&subcommand, json);
-        }
-        cli::Command::CursorTheme { args } => {
-            run_cursor_theme_command(&args);
         }
         cli::Command::Mcp {
             socket,
