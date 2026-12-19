@@ -8,6 +8,7 @@ mod calc_cell;
 mod capture_binding;
 mod click;
 mod double_click;
+mod drag;
 mod get_window_state;
 mod hotkey;
 mod invoke_menu;
@@ -1657,6 +1658,10 @@ pub fn register_all(
     ));
     registry.register(pid_window_guarded(
         right_click::RightClickTool::new(state.clone()),
+        &pid_window_candidates,
+    ));
+    registry.register(pid_window_guarded(
+        drag::DragTool::new(state.clone()),
         &pid_window_candidates,
     ));
     registry.register(pid_keyboard_guarded(
