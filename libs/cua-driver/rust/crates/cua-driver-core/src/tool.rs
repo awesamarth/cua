@@ -2583,7 +2583,11 @@ impl ToolRegistry {
         if has_adapter(crate::security_prompt::ADAPTER_ID) {
             crate::security_prompt::PromptInput::for_mode(context.mode()).stamp(&mut args);
         }
-        crate::tool_activity::note_tool_activity();
+        // Ending a session is cleanup, not agent work: counting it kept the
+        // display awake after a client disconnected (upstream eb75eac9c).
+        if resolved_name != "end_session" {
+            crate::tool_activity::note_tool_activity();
+        }
         let invoke = tool.invoke(args.clone());
         let mut result = match (&input_admission.desktop, lane_refusal) {
             (_, Some(refusal)) => refusal,
